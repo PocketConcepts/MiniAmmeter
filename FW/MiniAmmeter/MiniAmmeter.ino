@@ -44,39 +44,58 @@ uint8_t calculateResistiveDividerRatio() { //inverse (so it's int)
   return uint16_t(R_15 + R_13) / uint16_t(R_13);  //integer division to save memory
 }
 
-// Average ADC readings with integer scaling
-float readADC(uint8_t pin, uint32_t windowSize) {
-    uint32_t sum = 0;  
-    for (uint32_t i = 0; i < windowSize; i++) {
-        sum += analogRead(pin);  // Read ADC value
-        delayMicroseconds(10);  
+// Integer-only average of ADC readings.
+// Returns average ADC code (0..1023). If windowSize == 0 returns 0.
+uint16_t readADC(uint8_t pin, uint32_t windowSize) {
+    if (windowSize == 0) return 0;
+
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < windowSize; ++i) {
+        sum += (uint16_t)analogRead(pin);  // Read ADC value (0..1023)
+        delayMicroseconds(10);
     }
-    return (float)sum  / (float)windowSize;  // Return scaled average (1000x larger)
+
+    return (uint16_t)(sum / windowSize);  // integer average
 }
 
-// Calculate ILOAD based on transfer function
-float calculateILOAD(uint8_t averagingWindow) {
 
-  // Read VOUT using the ADC
-  float VOUT_ADC = readADC(VOUT_PIN, averagingWindow); 
+// Calculate ILOAD based on transfer function using integer math (scaled ×1000)
+int32_t calculateILOAD(uint8_t averagingWindow) {
+    // Read VOUT and VCC using the ADC
+    uint16_t VOUT_ADC = readADC(VOUT_PIN, averagingWindow);
+    uint16_t VCC_ADC  = readADC(VCC_PIN, averagingWindow);
 
-  // Read VCC using the ADC (only read once for consistency)
-  float VCC_ADC = readADC(VCC_PIN, averagingWindow); 
+    // Calculate VREF (~2.5V) based on VCC and the resistive divider ratio
+    // We'll scale results ×1000 to avoid losing fractional precision
+    uint16_t dividerRatio = calculateResistiveDividerRatio();  
+    // Assume dividerRatio is >0 to avoid divide-by-zero
+    uint32_t VREF_ADC = (uint32_t)VCC_ADC / dividerRatio;
 
-  // Calculate VREF (~2.5V) based on VCC and the resistive divider ratio
-  float VREF_ADC = (float(VCC_ADC) / calculateResistiveDividerRatio());  //doesn't really need to be float 
+    // Calculate gain
+    uint8_t GAIN = calculateGain();
 
-  // Calculate gain
-  uint8_t GAIN = calculateGain();
+    // Convert ADC codes to a scaled "voltage" value
+    // Step 1: difference
+    int32_t diff = (int32_t)VOUT_ADC - (int32_t)VREF_ADC;
 
-  float voltage = float(VOUT_ADC - VREF_ADC) * float(VCC_ADC/ 1023.0f) * (5.0f / 1.126f); // Convert ADC to voltage
-  
-  return voltage; //voltage is essentially ILOAD with this gain.
+    // Step 2: scale by VCC/1023 to get approximate volts (in mV)
+    // (VCC_ADC * 1000) / 1023 gives mV per ADC count
+    int32_t mV_per_count = ((int32_t)VCC_ADC * 1000) / 1023;
 
-  //float adjustedVoltage = voltage / GAIN;                   // Adjust for circuit gain
-  //float ILOAD = adjustedVoltage / R_1;                      // Apply Ohm's Law for current
+    // Step 3: convert to millivolts
+    int32_t voltage_mV = diff * mV_per_count;
 
+    // Step 4: apply (5.0 / 1.126) scaling, approx 4442/1000
+    voltage_mV = (voltage_mV * 4442) / 1000;
+
+    // Return scaled "voltage" (essentially ILOAD in mV units)
+    return voltage_mV;
+
+    // If needed later:
+    // int32_t adjustedVoltage_mV = voltage_mV / GAIN;
+    // int32_t ILOAD_mA = adjustedVoltage_mV / R_1_mOhm;
 }
+
 
 // Extract specific digit from int
 int getDigitAtPosition(int value, int position) {
@@ -166,7 +185,7 @@ void mainFunction() {
   // Calculate where to digit positions in display
   calculate_digit_position(); 
   
-  float ILOAD = calculateILOAD(1023);  // Calculate average of load
+  int32_t  ILOAD = calculateILOAD(1023);  // Calculate average of load
   drawDecimalNumber(ILOAD);
   
 }
@@ -183,16 +202,15 @@ void clearScreen() {
 }
 // Draw a right-aligned number
 
-void drawDecimalNumber(float number) {
-    // Convert from mA to A
-    float amps = float(number) / 1000.0f;
+void drawDecimalNumber(int32_t number) {
+    // number is in mA (scaled ×1000 in calculateILOAD)
+    int32_t amps_x100 = number / 10;  // now in centiamps (0.01A units)
 
-    // Truncate to two decimal places
-    int integerPart = (int)(amps);  // Get integer part
-    int decimalPart = (int)(abs(amps) * 100) % 100;  // Get first two decimal digits (use absolute value)
+    int integerPart = amps_x100 / 100;       // whole amps
+    int decimalPart = abs(amps_x100 % 100);  // two decimal digits
 
     // Handle negative numbers
-    if (amps < 0) {
+    if (amps_x100 < 0) {
         drawLargeChar(digit_position[1], '-');
         integerPart = -integerPart;  // Make integer part positive for the display logic
     } else {
